@@ -2,5 +2,5 @@
 # Supported by Verification Technology Inc.
 
 module VRtlComposer
-  VERSION = "0.1.0"
+  VERSION = "0.1.1"
 end
