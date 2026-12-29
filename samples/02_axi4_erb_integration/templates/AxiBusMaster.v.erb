@@ -1,0 +1,410 @@
+// Copyright (c) 2017-2026 Junichiro Minamitani
+// Supported by Verification Technology Inc.
+
+<%
+  module_name    = defined?(module_name)    ? module_name    : "AxiBusMaster"
+  num_of_masters = defined?(num_of_masters) ? num_of_masters : 8
+  axi3           = defined?(axi3)           ? axi3           : false
+
+  address_width = 32
+  data_width = 32
+  id_width = 4
+  if axi3 then
+    len_width = 4
+  else
+    len_width = 8
+  end
+
+%>
+module <%= module_name %> 
+#(
+    // Bit Width Configuration
+    parameter ADDRWIDTH = <%= address_width %>,
+    parameter DATAWIDTH = <%= data_width %>,
+    parameter IDWIDTH = <%= id_width %>,
+    parameter LENWIDTH = <%= len_width %>,
+
+    // Operation Control
+    parameter MULTIPLE_ID = 1,
+    parameter ID_BASE = <%= id_width %>'h0,
+
+    parameter READ_TRANSACTION = 1,
+    parameter READ_OUTSTANDING = 1,
+    parameter READ_START_ADDRESS = <%= address_width %>'h0000,
+    parameter READ_TRANSFER_LENGTH =  32'h0400,
+
+    parameter WRITE_TRANSACTION = 1,
+    parameter WRITE_OUTSTANDING = 1,
+    parameter WRITE_START_ADDRESS = <%= address_width %>'h0000,
+    parameter WRITE_TRANSFER_LENGTH = 32'h0400,
+
+    parameter CH_ADDR_OFFSET = <%= address_width %>'h1000,
+    parameter MAX_BURST_LEN = 8'd8,
+    parameter MIN_BURST_LEN = MAX_BURST_LEN
+)
+(
+    input                     ACLK,
+    input                     ARESETn,
+// Read Address Channel
+    output  [IDWIDTH-1:0]     ARID,
+    output  [ADDRWIDTH-1:0]   ARADDR,
+    output  [LENWIDTH-1:0]    ARLEN,
+    output  [2:0]             ARSIZE,
+    output  [1:0]             ARBURST,
+    output                    ARVALID,
+    input                     ARREADY,
+// Read Data Channel
+    input   [IDWIDTH-1:0]     RID,
+    input   [DATAWIDTH-1:0]   RDATA,
+    input   [1:0]             RRESP,
+    input                     RLAST,
+    input                     RVALID,
+    output                    RREADY,
+// Write Address Channel
+    output  [IDWIDTH-1:0]     AWID,
+    output  [ADDRWIDTH-1:0]   AWADDR,
+    output  [LENWIDTH-1:0]    AWLEN,
+    output  [2:0]             AWSIZE,
+    output  [1:0]             AWBURST,
+    output                    AWVALID,
+    input                     AWREADY,
+// Write Data Channel
+<% if axi3 then %>
+    output  [IDWIDTH-1:0]     WID,
+<% end %>
+    output  [DATAWIDTH-1:0]   WDATA,
+    output  [DATAWIDTH/8-1:0] WSTRB,
+    output                    WLAST,
+    output                    WVALID,
+    input                     WREADY,
+// Write Response Channel
+    input   [IDWIDTH-1:0]     BID,
+    input   [1:0]             BRESP,
+    input                     BVALID,
+    output                    BREADY,
+
+    input                     start_req,
+    input                     transaction_enable,
+    output                    stop,
+    output                    transaction_error
+);
+
+<% if !axi3 then %>
+    wire  [IDWIDTH-1:0]    WID;
+<% end %>
+    wire [<%= num_of_masters - 1 %>:0] external_ready;
+
+<% num_of_masters.times do |ch| %>
+
+    wire [IDWIDTH-1:0]     arid_ch<%= ch %>;
+    wire [ADDRWIDTH-1:0]   araddr_ch<%= ch %>;
+    wire [LENWIDTH-1:0]    arlen_ch<%= ch %>;
+    wire [2:0]             arsize_ch<%= ch %>;
+    wire [1:0]             arburst_ch<%= ch %>;
+    wire                   arvalid_ch<%= ch %>;
+    wire                   arsel_ch<%= ch %>;
+    wire                   arready_ch<%= ch %>;
+
+    wire                   rready_ch<%= ch %>;
+
+    wire [IDWIDTH-1:0]     awid_ch<%= ch %>;
+    wire [ADDRWIDTH-1:0]   awaddr_ch<%= ch %>;
+    wire [LENWIDTH-1:0]    awlen_ch<%= ch %>;
+    wire [2:0]             awsize_ch<%= ch %>;
+    wire [1:0]             awburst_ch<%= ch %>;
+    wire                   awvalid_ch<%= ch %>;
+    wire                   awready_ch<%= ch %>;
+
+    wire [IDWIDTH-1:0]     wid_ch<%= ch %>;
+    wire [DATAWIDTH-1:0]   wdata_ch<%= ch %>;
+    wire [DATAWIDTH/8-1:0] wstrb_ch<%= ch %>;
+    wire                   wlast_ch<%= ch %>;
+    wire                   wvalid_ch<%= ch %>;
+    wire                   wready_ch<%= ch %>;
+
+    wire                   awvalid_out_ch<%= ch %>;
+    wire                   wvalid_out_ch<%= ch %>;
+    wire                   wlast_out_ch<%= ch %>;
+
+    wire                   bready_ch<%= ch %>;
+    
+    wire [ADDRWIDTH-1:0] read_start_address_ch<%= ch %> = READ_START_ADDRESS + CH_ADDR_OFFSET * <%= ch %>;
+    wire [31:0] read_transfer_length_ch<%= ch %>        = READ_TRANSFER_LENGTH;
+    wire [1:0] read_burst_type_ch<%= ch %>              = 2'b01; // INCR
+    wire [7:0] read_burst_length_ch<%= ch %>            = (<%= ch %> < <%= num_of_masters - 1 %>) ? MAX_BURST_LEN : MIN_BURST_LEN;
+
+    reg  read_start_req_ch<%= ch %>        = 1'b0;
+    reg  read_transaction_enable_ch<%= ch %>  = 1'b0;
+
+    wire read_id_match_ch<%= ch %>;
+    wire read_resp_error_ch<%= ch %>;
+    wire read_burst_len_error_ch<%= ch %>;
+    wire read_no_response_error_ch<%= ch %>;
+    wire read_data_error_ch<%= ch %>;
+
+    wire read_stop_ch<%= ch %>;
+    wire read_transfer_not_complete_error_ch<%= ch %>;
+
+    wire [ADDRWIDTH-1:0] write_start_address_ch<%= ch %> = WRITE_START_ADDRESS + CH_ADDR_OFFSET * <%= ch %>;
+    wire [31:0] write_transfer_length_ch<%= ch %>        = WRITE_TRANSFER_LENGTH;
+    wire [1:0] write_burst_type_ch<%= ch %>              = 2'b01; // INCR
+    wire [7:0] write_burst_length_ch<%= ch %>            =  (<%= ch %> < <%= num_of_masters - 1 %>) ? MAX_BURST_LEN : MIN_BURST_LEN;
+
+    reg  write_start_req_ch<%= ch %>       = 1'b0;
+    reg  write_transaction_enable_ch<%= ch %> = 1'b0;
+
+    wire write_id_match_ch<%= ch %>;
+    wire write_no_response_error_ch<%= ch %>;
+
+    wire write_stop_ch<%= ch %>;
+    wire write_transfer_not_complete_error_ch<%= ch %>;
+
+    wire write_arbiter_valid_ch<%= ch %>;
+    wire write_arbiter_last_ch<%= ch %>;
+    wire write_arbiter_select_ch<%= ch %>;
+    wire write_arbiter_ready_ch<%= ch %>;
+
+    wire [<%= id_width - 1 %>:0]  id_ch<%= ch %> = ID_BASE + (MULTIPLE_ID ? <%= "%d'h%d" % [id_width, ch] %> : <%= id_width %>'h0);
+
+    ReadBusMaster #(
+          .ADDRWIDTH(ADDRWIDTH),
+          .DATAWIDTH(DATAWIDTH),
+          .IDWIDTH(IDWIDTH),
+          .LENWIDTH(LENWIDTH))
+      ReadBusMaster_ch<%= "%02d" % ch %> (
+          .ACLK(ACLK),
+          .ARESETn(ARESETn),
+
+          .ARID(arid_ch<%= ch %>),
+          .ARADDR(araddr_ch<%= ch %>),
+          .ARLEN(arlen_ch<%= ch %>),
+          .ARSIZE(arsize_ch<%= ch %>),
+          .ARBURST(arburst_ch<%= ch %>),
+          .ARVALID(arvalid_ch<%= ch %>),
+          .ARREADY(arready_ch<%= ch %>),
+
+          .RID(RID),
+          .RDATA(RDATA),
+          .RRESP(RRESP),
+          .RLAST(RLAST),
+          .RVALID(RVALID),
+          .RREADY(rready_ch<%= ch %>),
+
+          .start_req(read_start_req_ch<%= ch %>),
+          .transaction_enable(read_transaction_enable_ch<%= ch %>),
+          .id(id_ch<%= ch %>),
+          .start_address(read_start_address_ch<%= ch %>),
+          .transfer_length(read_transfer_length_ch<%= ch %>),
+          .burst_type(read_burst_type_ch<%= ch %>),
+          .burst_length(read_burst_length_ch<%= ch %>),
+          .id_match(read_id_match_ch<%= ch %>),
+          .resp_error(read_resp_error_ch<%= ch %>),
+          .burst_len_error(read_burst_len_error_ch<%= ch %>),
+          .no_response_error(read_no_response_error_ch<%= ch %>),
+          .data_error(read_data_error_ch<%= ch %>),
+          .stop(read_stop_ch<%= ch %>),
+          .transfer_not_complete_error(read_transfer_not_complete_error_ch<%= ch %>));
+
+    WriteBusMaster #(
+          .ADDRWIDTH(ADDRWIDTH),
+          .DATAWIDTH(DATAWIDTH),
+          .IDWIDTH(IDWIDTH),
+          .LENWIDTH(LENWIDTH))
+      WriteBusMaster_ch<%= "%02d" % ch %> (
+          .ACLK(ACLK),
+          .ARESETn(ARESETn),
+
+          .AWID(awid_ch<%= ch %>),
+          .AWADDR(awaddr_ch<%= ch %>),
+          .AWLEN(awlen_ch<%= ch %>),
+          .AWSIZE(awsize_ch<%= ch %>),
+          .AWBURST(awburst_ch<%= ch %>),
+          .AWVALID(awvalid_ch<%= ch %>),
+          .AWREADY(awready_ch<%= ch %>),
+
+          .WID(wid_ch<%= ch %>),
+          .WDATA(wdata_ch<%= ch %>),
+          .WSTRB(wstrb_ch<%= ch %>),
+          .WLAST(wlast_ch<%= ch %>),
+          .WVALID(wvalid_ch<%= ch %>),
+          .WREADY(wready_ch<%= ch %>),
+
+          .BID(BID),
+          .BRESP(BRESP),
+          .BVALID(BVALID),
+          .BREADY(bready_ch<%= ch %>),
+
+          .start_req(write_start_req_ch<%= ch %>),
+          .transaction_enable(write_transaction_enable_ch<%= ch %>),
+          .id(id_ch<%= ch %>),
+          .start_address(write_start_address_ch<%= ch %>),
+          .burst_type(write_burst_type_ch<%= ch %>),
+          .burst_length(write_burst_length_ch<%= ch %>),
+          .transfer_length(write_transfer_length_ch<%= ch %>),
+          .id_match(write_id_match_ch<%= ch %>),
+          .no_response_error(write_no_response_error_ch<%= ch %>),
+          .stop(write_stop_ch<%= ch %>),
+          .transfer_not_complete_error(write_transfer_not_complete_error_ch<%= ch %>));
+
+WriteReqSync2  WriteSynchronizer_ch<%= "%02d" % ch %> (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+
+        .addr_valid_in(awvalid_ch<%= ch %>),
+        .addr_ready_in(awready_ch<%= ch %>),
+        .addr_slave_sel(1'b1),
+
+        .data_valid_in(wvalid_ch<%= ch %>),
+        .data_last_in(wlast_ch<%= ch %>),
+        .data_ready_in(wready_ch<%= ch %>),
+
+        .arbt_valid_in(write_arbiter_valid_ch<%= ch %>),
+        .arbt_last_in(write_arbiter_last_ch<%= ch %>),
+        .arbt_ready_in(write_arbiter_ready_ch<%= ch %>),
+        .arbt_select_in(write_arbiter_select_ch<%= ch %>),
+        .arbt_ready_out(external_ready[<%= ch %>]),
+
+        .addr_valid_out(awvalid_out_ch<%= ch %>),
+        .addr_ready_out(AWREADY),
+        .data_valid_out(wvalid_out_ch<%= ch %>),
+        .data_last_out(wlast_out_ch<%= ch %>),
+        .data_ready_out(WREADY));
+
+
+<% end %>
+
+// Read Address Channel
+
+Arbiter2 #(.NUM_OF_REQ(<%= num_of_masters %>))
+    ReadAddressChannelArbiter (
+          .clk(ACLK),
+          .n_reset(ARESETn),
+          .valid_in({<%= (0...num_of_masters).map{|n| "arvalid_ch#{n}"}.join(',') %>}),
+          .last_in(<%= num_of_masters %>'b<%= ([1] * num_of_masters).join %>),
+          .ready_in({<%= (0...num_of_masters).map{|n| "arready_ch#{n}"}.join(',') %>}),
+          .select_in({<%= (0...num_of_masters).map{|n| "arsel_ch#{n}"}.join(',') %>}),
+          .ready_out(ARREADY),
+          .lowest_priority_in(<%= Math.log2(num_of_masters).ceil.to_i * num_of_masters %>'d0),
+          .change_priority(1'b0));
+
+    assign ARID    = <%= (0...num_of_masters).map{|n| "({#{id_width}{arsel_ch#{n}}} & arid_ch#{n})"}.join('|') %>;
+    assign ARADDR  = <%= (0...num_of_masters).map{|n| "({#{address_width}{arsel_ch#{n}}} & araddr_ch#{n})"}.join('|') %>;
+    assign ARLEN   = <%= (0...num_of_masters).map{|n| "({#{len_width}{arsel_ch#{n}}} & arlen_ch#{n})"}.join('|') %>;
+    assign ARSIZE  = <%= (0...num_of_masters).map{|n| "({3{arsel_ch#{n}}} & arsize_ch#{n})"}.join('|') %>;
+    assign ARBURST = <%= (0...num_of_masters).map{|n| "({2{arsel_ch#{n}}} & arburst_ch#{n})"}.join('|') %>;
+    assign ARVALID = <%= (0...num_of_masters).map{|n| "(arsel_ch#{n} & arvalid_ch#{n})"}.join('|') %>;
+
+// Read Data Channel
+
+    assign RREADY  = <%= (0...num_of_masters).map{|n| "rready_ch#{n}"}.join('|') %>;
+
+
+// Write Address/Data Arbiter
+
+Arbiter2 #(.NUM_OF_REQ(<%= num_of_masters %>))
+    WriteAddressDataArbiter (
+          .clk(ACLK),
+          .n_reset(ARESETn),
+          .valid_in({<%= (0...num_of_masters).map{|n| "write_arbiter_valid_ch#{n}"}.join(',') %>}),
+          .last_in({<%= (0...num_of_masters).map{|n| "write_arbiter_last_ch#{n}"}.join(',') %>}),
+          .ready_in({<%= (0...num_of_masters).map{|n| "write_arbiter_ready_ch#{n}"}.join(',') %>}),
+          .select_in({<%= (0...num_of_masters).map{|n| "write_arbiter_select_ch#{n}"}.join(',') %>}),
+          .ready_out(|external_ready),
+          .lowest_priority_in(<%= Math.log2(num_of_masters).ceil.to_i * num_of_masters %>'d0),
+          .change_priority(1'b0));
+
+// Write Address Channel
+
+    assign AWID    = <%= (0...num_of_masters).map{|n| "({#{id_width}{awvalid_out_ch#{n}}} & awid_ch#{n})"}.join('|') %>;
+    assign AWADDR  = <%= (0...num_of_masters).map{|n| "({#{address_width}{awvalid_out_ch#{n}}} & awaddr_ch#{n})"}.join('|') %>;
+    assign AWLEN   = <%= (0...num_of_masters).map{|n| "({#{len_width}{awvalid_out_ch#{n}}} & awlen_ch#{n})"}.join('|') %>;
+    assign AWSIZE  = <%= (0...num_of_masters).map{|n| "({3{awvalid_out_ch#{n}}} & awsize_ch#{n})"}.join('|') %>;
+    assign AWBURST = <%= (0...num_of_masters).map{|n| "({2{awvalid_out_ch#{n}}} & awburst_ch#{n})"}.join('|') %>;
+    assign AWVALID = <%= (0...num_of_masters).map{|n| "awvalid_out_ch#{n}"}.join('|') %>;
+
+// Write Data Channel
+
+    assign WID    = <%= (0...num_of_masters).map{|n| "({#{id_width}{wvalid_out_ch#{n}}} & wid_ch#{n})"}.join('|') %>;
+    assign WDATA  = <%= (0...num_of_masters).map{|n| "({#{data_width}{wvalid_out_ch#{n}}} & wdata_ch#{n})"}.join('|') %>;
+    assign WSTRB  = <%= (0...num_of_masters).map{|n| "({#{data_width/4}{wvalid_out_ch#{n}}} & wstrb_ch#{n})"}.join('|') %>;
+    assign WLAST  = <%= (0...num_of_masters).map{|n| "wlast_out_ch#{n}"}.join('|') %>;
+    assign WVALID = <%= (0...num_of_masters).map{|n| "wvalid_out_ch#{n}"}.join('|') %>;
+
+// Write Response Channel
+
+    assign BREADY  = <%= (0...num_of_masters).map{|n| "bready_ch#{n}"}.join('|') %>;
+
+// Model control
+
+
+    always @(posedge ACLK)
+    begin
+        if(!ARESETn) begin
+<% num_of_masters.times do |ch| %>
+            read_start_req_ch<%= ch %> <= 1'b0;
+            write_start_req_ch<%= ch %> <= 1'b0;
+<% end %>
+        end
+        else begin
+            if(start_req) begin
+                if(READ_TRANSACTION) begin
+                    read_start_req_ch0 <= 1'b1;
+                end
+                if(WRITE_TRANSACTION) begin
+                    write_start_req_ch0 <= 1'b1;
+                end
+<% (1...num_of_masters).each do |ch| %>
+                if(READ_TRANSACTION && READ_OUTSTANDING > <%= ch %>) begin
+                    read_start_req_ch<%= ch %> <= 1'b1;
+                end
+                if(WRITE_TRANSACTION && WRITE_OUTSTANDING > <%= ch %>) begin
+                    write_start_req_ch<%= ch %> <= 1'b1;
+                end
+<% end %>
+            end
+            else begin
+<% num_of_masters.times do |ch| %>
+                read_start_req_ch<%= ch %> <= 1'b0;
+                write_start_req_ch<%= ch %> <= 1'b0;
+<% end %>
+            end
+        end
+    end
+
+
+    always @(posedge ACLK)
+    begin
+        if(!ARESETn) begin
+<% num_of_masters.times do |ch| %>
+            read_transaction_enable_ch<%= ch %> <= 1'b0;
+            write_transaction_enable_ch<%= ch %> <= 1'b0;
+<% end %>
+        end
+        else begin
+<% num_of_masters.times do |ch| %>
+            if(READ_TRANSACTION) read_transaction_enable_ch<%= ch %> <= transaction_enable;
+            if(WRITE_TRANSACTION) write_transaction_enable_ch<%= ch %> <= transaction_enable;
+<% end %>
+<% num_of_masters.times do |ch| %>
+            if(READ_TRANSACTION && READ_OUTSTANDING > <%= ch %>) read_transaction_enable_ch<%= ch %> <= transaction_enable;
+            if(WRITE_TRANSACTION && WRITE_OUTSTANDING > <%= ch %>) write_transaction_enable_ch<%= ch %> <= transaction_enable;
+<% end %>
+        end
+    end
+
+    wire all_read_stop  = (&{<%= (0...num_of_masters).map{|n| "((READ_OUTSTANDING <= #{n}) || read_stop_ch#{n})"}.join(',') %>});
+    wire all_write_stop = (&{<%= (0...num_of_masters).map{|n| "((WRITE_OUTSTANDING <= #{n}) || write_stop_ch#{n})"}.join(',') %>});
+
+    assign stop =  (READ_TRANSACTION && WRITE_TRANSACTION) ? all_read_stop & all_write_stop
+                :  ((READ_TRANSACTION && all_read_stop) || (WRITE_TRANSACTION && all_write_stop));
+
+    assign transaction_error = |{
+                                  {<%= (0...num_of_masters).map{|n| "read_resp_error_ch#{n}"}.join(',') %>},
+                                  {<%= (0...num_of_masters).map{|n| "read_burst_len_error_ch#{n}"}.join(',') %>},
+                                  {<%= (0...num_of_masters).map{|n| "read_no_response_error_ch#{n}"}.join(',') %>},
+                                  {<%= (0...num_of_masters).map{|n| "read_data_error_ch#{n}"}.join(',') %>},
+                                  {<%= (0...num_of_masters).map{|n| "read_transfer_not_complete_error_ch#{n}"}.join(',') %>},
+                                  {<%= (0...num_of_masters).map{|n| "write_no_response_error_ch#{n}"}.join(',') %>},
+                                  {<%= (0...num_of_masters).map{|n| "write_transfer_not_complete_error_ch#{n}"}.join(',') %>}
+                                };
+endmodule

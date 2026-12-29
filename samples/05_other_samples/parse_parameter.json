@@ -1,0 +1,13 @@
+{
+  "RTL_dir_list": [
+    "../sample_data/RTL"
+  ],
+  "read_file_list": [
+    "FIFO3a.v"
+  ],
+  "top_module": "FIFO3",
+  "parameter": {
+    "DATAWIDTH": 32
+  },
+  "parse_output_json_file": "output/parse_signal_list_hier/parse_output.json"
+}

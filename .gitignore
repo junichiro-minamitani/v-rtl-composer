@@ -1,0 +1,22 @@
+# Generated sample outputs (preserve empty output directories via .gitkeep)
+samples/**/output/*
+!samples/**/output/.gitkeep
+
+# Ruby / Gem build artifacts
+*.gem
+/pkg/
+/.bundle/
+/vendor/bundle/
+
+# Editor / IDE / LSP
+/.ruby-lsp/
+/.vscode/
+.project
+.buildpath
+*.swp
+*.swo
+*~
+
+# OS metadata
+.DS_Store
+Thumbs.db

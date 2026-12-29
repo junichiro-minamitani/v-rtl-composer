@@ -1,0 +1,150 @@
+#!/usr/bin/env ruby
+# Copyright (c) 2017-2026 Junichiro Minamitani
+# Supported by Verification Technology Inc.
+
+require "optparse"
+
+local_lib = File.expand_path("../lib/v_rtl_composer.rb", __dir__)
+if File.exist?(local_lib)
+  require local_lib
+else
+  require "v_rtl_composer"
+end
+
+include VRtlComposer
+include LogMessage
+
+USAGE_TEXT = <<~USAGE
+  RTL Connection Check Tool (v-rtl-check-connection #{VRtlComposer::VERSION})
+
+  Usage:
+      v-rtl-check-connection [options] <top_module_or_file> [rtl_files...]
+
+      The first positional argument can be either the top module name or
+      the top module's Verilog/SystemVerilog filename (<top>.v / <top>.sv).
+
+  Options:
+      -a, --all             Perform hierarchical connection check across submodules
+      -p FILES              Read specified files in port-only mode (":" separated)
+      -i DIRS               Add include directories (":" separated)
+      -f FILELIST           Read HDL files/options from a filelist
+      -v FILE               Add a library HDL file
+      -y DIR                Add all HDL files (.v/.sv/.vhd/.vhdl) in directory
+      --port_only           Read all subsequent files/filelists in port-only mode
+      --version             Show version
+      -h, --help            Show this help message
+
+  Filelist entries (one directive per line, supports $ENV / ${ENV}):
+      <hdl_file>
+      -f <filelist>
+      -v <hdl_file>
+      -y <directory>
+      +incdir+<dir>[+<dir>...]
+USAGE
+
+if ARGV.empty?
+  puts USAGE_TEXT
+  exit 0
+end
+
+# Preserve original ARGV order to track items appearing before/after --port_only
+raw_argv = ARGV.dup
+
+rtl_file_list = []
+port_only_list = []
+incdir_list = ["."]
+flist_entries = []
+lib_entries = []
+hier_check = false
+port_only_seen = false
+
+opt = OptionParser.new do |o|
+  o.on("-a", "--all") { hier_check = true }
+  o.on("-i VAL") { |v| incdir_list.concat(v.split(":")) }
+  o.on("-p VAL") { |v| port_only_list.concat(v.split(":")) }
+  o.on("-f VAL") { |v| flist_entries << [v, port_only_seen] }
+  o.on("-v VAL") { |v| lib_entries << [v, port_only_seen] }
+  o.on("-y VAL") do |v|
+    FileListParser.collect_dir_hdl_files(v).each do |fname|
+      lib_entries << [fname, port_only_seen]
+    end
+  end
+  o.on("--port_only", "--port-only") { port_only_seen = true }
+  o.on("--version") do
+    puts "v-rtl-check-connection #{VRtlComposer::VERSION}"
+    exit 0
+  end
+  o.on("-h", "--help") do
+    puts USAGE_TEXT
+    exit 0
+  end
+end
+
+begin
+  filename_arg = opt.parse(ARGV)
+rescue OptionParser::ParseError => e
+  printError(e.message)
+  exit 1
+end
+
+if filename_arg.empty?
+  printError("Top module name or top RTL file is required.")
+  STDERR.puts USAGE_TEXT
+  exit 1
+end
+
+first_arg = filename_arg[0]
+top_base = File.basename(first_arg)
+if (m = top_base.match(/\A(\w+)\.s?v\z/))
+  top_module = m[1]
+else
+  top_module = top_base
+  filename_arg.delete_at(0)
+end
+
+# Identify positional filenames appearing before --port_only / --port-only
+full_read_files = {}
+before_port_only = true
+raw_argv.each do |arg|
+  if arg == "--port_only" || arg == "--port-only"
+    before_port_only = false
+  elsif before_port_only
+    full_read_files[arg] = true
+  end
+end
+
+filename_arg.each do |fname|
+  if full_read_files[fname]
+    rtl_file_list << fname
+  else
+    port_only_list << fname
+  end
+end
+
+parser = FileListParser.new
+flist_entries.each do |flist_name, is_port_only|
+  parsed = parser.parse(flist_name)
+  incdir_list.concat(parsed[:include_dirs])
+  target = is_port_only ? port_only_list : rtl_file_list
+  target.concat(parsed[:files])
+  target.concat(parsed[:library_files])
+end
+
+lib_entries.each do |lib_file, is_port_only|
+  target = is_port_only ? port_only_list : rtl_file_list
+  target << lib_file
+end
+
+begin
+  checker = ConnectionChecker.new(
+    top_module: top_module,
+    rtl_files: rtl_file_list,
+    port_only_files: port_only_list,
+    include_dirs: incdir_list.uniq,
+    hierarchical: hier_check
+  )
+  checker.run
+rescue => e
+  printError(e)
+  exit 1
+end

@@ -1,0 +1,404 @@
+// Copyright (c) 2017-2026 Junichiro Minamitani
+// Supported by Verification Technology Inc.
+
+<%
+  # AXI bus configuration (overridable via ERB#result_with_hash)
+  axi3                = defined?(axi3)                ? axi3                : false
+  id_width            = defined?(id_width)            ? id_width            : 6
+  address_width       = defined?(address_width)       ? address_width       : 32
+  data_width          = defined?(data_width)          ? data_width          : 32
+  read_data_interlave = defined?(read_data_interlave) ? read_data_interlave : true
+
+  # DDR configuration
+  page_mask         = defined?(page_mask)         ? page_mask         : 0xffff0000
+  bank_address_mask = defined?(bank_address_mask) ? bank_address_mask : 0x0000e000
+  bank_address      = defined?(bank_address)      ? bank_address      : [
+    0x00000000,
+    0x00002000,
+    0x00004000,
+    0x00006000,
+    0x00008000,
+    0x0000a000,
+    0x0000c000,
+    0x0000e000,
+  ]
+  num_of_bank = bank_address.length
+
+  latency_counter_width = defined?(latency_counter_width) ? latency_counter_width : 8
+  cas_latency           = defined?(cas_latency)           ? cas_latency           : 5
+  ras_latency           = defined?(ras_latency)           ? ras_latency           : 10
+  read_write_tat        = defined?(read_write_tat)        ? read_write_tat        : 20
+
+  # DDRC configuration
+  cam_depth = defined?(cam_depth) ? cam_depth : 8
+%>
+module AxiBusSlave
+#(
+  parameter IDWIDTH = <%= id_width %>,
+  parameter ADDRWIDTH = <%= address_width %>,
+  parameter DATAWIDTH = <%= data_width %>,
+  parameter AXI3 = <%= axi3 ? 1 : 0 %>,
+  parameter LENWIDTH = <%= axi3 ? 4 : 8 %>,
+  parameter LATENCY_COUNTER_WIDTH = <%= latency_counter_width %>,
+  parameter CAS_LATENCY =   <%= latency_counter_width %>'d<%= cas_latency %>,
+  parameter RAS_LATENCY =   <%= latency_counter_width %>'d<%= ras_latency %>,
+  parameter READ_WRITE_TAT = <%= latency_counter_width %>'d<%= read_write_tat %>,
+  parameter COUNTER_PERIOD = 32'h00100000
+)
+(
+  input                         ACLK,
+  input                         ARESETn,
+
+  input  [IDWIDTH-1:0]          AWID,
+  input  [ADDRWIDTH-1:0]        AWADDR,
+  input  [LENWIDTH-1:0]         AWLEN,
+  input  [2:0]                  AWSIZE,
+  input  [1:0]                  AWBURST,
+  input                         AWVALID,
+  output                        AWREADY,
+
+<% if axi3 then %>
+  input  [IDWIDTH-1:0]          WID, // WID == AWID if AXI4
+<% end %>
+  input  [DATAWIDTH-1:0]        WDATA,
+  input  [DATAWIDTH/8-1:0]      WSTRB,
+  input                         WLAST,
+  input                         WVALID,
+  output                        WREADY,
+
+  output     [IDWIDTH-1:0]      BID,
+  output     [1:0]              BRESP,
+  output                        BVALID,
+  input                         BREADY,
+
+  input  [IDWIDTH-1:0]          ARID,
+  input  [ADDRWIDTH-1:0]        ARADDR,
+  input  [LENWIDTH-1:0]         ARLEN,
+  input  [2:0]                  ARSIZE,
+  input  [1:0]                  ARBURST,
+  input                         ARVALID,
+  output                        ARREADY,
+
+  output [IDWIDTH-1:0]          RID,
+  output [DATAWIDTH-1:0]        RDATA,
+  output [1:0]                  RRESP,
+  output                        RLAST,
+  output                        RVALID,
+  input                         RREADY,
+
+  output reg                    read_period = 1'b0,
+  output reg                    write_period = 1'b0,
+  output                        data_error
+);
+
+  wire  [IDWIDTH-1:0]          WriteAddrFifo_AWID;
+  wire  [ADDRWIDTH-1:0]        WriteAddrFifo_AWADDR;
+  wire  [LENWIDTH-1:0]         WriteAddrFifo_AWLEN;
+  wire  [2:0]                  WriteAddrFifo_AWSIZE;
+  wire  [1:0]                  WriteAddrFifo_AWBURST;
+  wire                         WriteAddrFifo_AWVALID;
+  wire                         WriteAddrFifo_AWREADY;
+
+  wire  [IDWIDTH-1:0]          WriteDataFifo_WID;
+  wire  [DATAWIDTH-1:0]        WriteDataFifo_WDATA;
+  wire  [DATAWIDTH/8-1:0]      WriteDataFifo_WSTRB;
+  wire                         WriteDataFifo_WLAST;
+  wire                         WriteDataFifo_WVALID;
+  wire                         WriteDataFifo_WREADY;
+
+
+AFIFO #(.DATAWIDTH(IDWIDTH+ADDRWIDTH+LENWIDTH+3+2), .FIFODEPTH(4))
+    WriteAddressFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(AWVALID),
+        .data_in({AWID, AWADDR, AWLEN, AWSIZE, AWBURST}),
+        .ready_in(AWREADY),
+
+        .ready_out(WriteAddrFifo_AWREADY),
+        .data_out({WriteAddrFifo_AWID, WriteAddrFifo_AWADDR, WriteAddrFifo_AWLEN, WriteAddrFifo_AWSIZE, WriteAddrFifo_AWBURST}),
+        .valid_out(WriteAddrFifo_AWVALID),
+        .full());
+
+<% if axi3 then %>
+DFIFO #(.DATAWIDTH(IDWIDTH+DATAWIDTH+DATAWIDTH/8+1), 
+        .FIFODEPTH(128))
+    WriteDataFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(WVALID),
+        .data_in({WID,WDATA,WSTRB,WLAST}),
+        .ready_in(WREADY),
+        .ready_out(WriteDataFifo_WREADY),
+        .data_out({WriteDataFifo_WID,WriteDataFifo_WDATA,WriteDataFifo_WSTRB,WriteDataFifo_WLAST}),
+        .valid_out(WriteDataFifo_WVALID));
+
+<% end %>
+
+<% if !axi3 then %>
+DFIFO #(.DATAWIDTH(DATAWIDTH+DATAWIDTH/8+1), 
+        .FIFODEPTH(128))
+    WriteDataFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(WVALID),
+        .data_in({WDATA,WSTRB,WLAST}),
+        .ready_in(WREADY),
+        .ready_out(WriteDataFifo_WREADY),
+        .data_out({WriteDataFifo_WDATA,WriteDataFifo_WSTRB,WriteDataFifo_WLAST}),
+        .valid_out(WriteDataFifo_WVALID));
+
+  reg  [IDWIDTH-1:0]  WriteAddrFifo_AWID_d = {IDWIDTH{1'b0}};
+
+  always @(posedge ACLK) begin
+    if(!ARESETn) begin
+        WriteAddrFifo_AWID_d = {IDWIDTH{1'b0}};
+    end
+    else begin
+        if(WriteAddrFifo_AWVALID && WriteAddrFifo_AWREADY) begin
+            WriteAddrFifo_AWID_d = WriteAddrFifo_AWID;
+        end
+    end
+  end
+
+  assign WriteDataFifo_WID = WriteAddrFifo_AWID_d;
+
+<% end %>
+
+  wire  [<%= num_of_bank - 1 %>:0]  araddr_sel_bank;
+  wire  [<%= num_of_bank - 1 %>:0]  arvalid_bank;
+  wire  [<%= num_of_bank - 1 %>:0]  arready_bank;
+
+  wire  [<%= num_of_bank - 1 %>:0]  awaddr_sel_bank;
+  wire  [<%= num_of_bank - 1 %>:0]  awvalid_bank;
+  wire  [<%= num_of_bank - 1 %>:0]  awready_bank;
+  wire  [<%= num_of_bank - 1 %>:0]  wvalid_bank;
+  wire  [<%= num_of_bank - 1 %>:0]  wlast_bank;
+  wire  [<%= num_of_bank - 1 %>:0]  wready_bank;
+  wire  [<%= num_of_bank - 1 %>:0]  arbt_ready;
+
+  wire  [<%= num_of_bank - 1 %>:0]  bvalid_bank;
+  wire  [<%= num_of_bank - 1 %>:0]  bready_bank;
+
+  wire  [<%= num_of_bank - 1 %>:0]  rlast_bank;
+  wire  [<%= num_of_bank - 1 %>:0]  rvalid_bank;
+  wire  [<%= num_of_bank - 1 %>:0]  rready_bank;
+
+  wire [IDWIDTH-1:0]    bid_bank    [<%= num_of_bank - 1 %>:0];
+  wire [1:0]            bresp_bank  [<%= num_of_bank - 1 %>:0];
+
+  wire [IDWIDTH-1:0]    rid_bank    [<%= num_of_bank - 1 %>:0];
+  wire [DATAWIDTH-1:0]  rdata_bank  [<%= num_of_bank - 1 %>:0];
+  wire [1:0]            rresp_bank  [<%= num_of_bank - 1 %>:0];
+
+  wire [<%= num_of_bank - 1 %>:0]  data_error_bank;
+
+
+<% num_of_bank.times do |bank| %>
+
+  assign  araddr_sel_bank[<%= bank %>] = (((ARADDR ^ <%= bank_address[bank] %>) & <%= bank_address_mask %>) == {ADDRWIDTH{1'b0}});
+  assign  arvalid_bank[<%= bank %>] = ARVALID & araddr_sel_bank[<%= bank %>];
+
+  assign  awaddr_sel_bank[<%= bank %>] = (((WriteAddrFifo_AWADDR ^ <%= bank_address[bank] %>) & <%= bank_address_mask %>) == {ADDRWIDTH{1'b0}});
+<% end %>
+
+WriteReqSync
+        #(.SLAVE_NUM(<%= num_of_bank %>))
+    WriteChannelSynchronizer (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+
+        .addr_valid_in(WriteAddrFifo_AWVALID),
+        .addr_ready_in(WriteAddrFifo_AWREADY),
+        .addr_slave_sel(awaddr_sel_bank),
+
+        .data_valid_in(WriteDataFifo_WVALID),
+        .data_last_in(WriteDataFifo_WLAST),
+        .data_ready_in(WriteDataFifo_WREADY),
+
+        .arbt_valid_in(),
+        .arbt_last_in(),
+        .arbt_ready_in(arbt_ready),
+        .arbt_ready_out(arbt_ready),
+        
+        .addr_valid_out(awvalid_bank),
+        .addr_ready_out(awready_bank),
+        .data_valid_out(wvalid_bank),
+        .data_last_out(wlast_bank),
+        .data_ready_out(wready_bank));
+
+
+
+<% num_of_bank.times do |bank| %>
+
+  DRAMC_model #(
+          .IDWIDTH(IDWIDTH),
+          .ADDRWIDTH(ADDRWIDTH),
+          .DATAWIDTH(DATAWIDTH),
+          .AXI3(AXI3),
+          .LENWIDTH(LENWIDTH),
+          .CAMDEPTH(<%= cam_depth %>),
+          .PAGEMASK(<%= "%d'h%0x" % [address_width, page_mask] %>),
+          .LATENCY_COUNTER_WIDTH(LATENCY_COUNTER_WIDTH),
+          .CAS_LATENCY(CAS_LATENCY),
+          .RAS_LATENCY(RAS_LATENCY),
+          .READ_WRITE_TAT(READ_WRITE_TAT))
+      DRAM_bank<%= bank %> (
+          .ACLK(ACLK),
+          .ARESETn(ARESETn),
+
+          .AWID(WriteAddrFifo_AWID),
+          .AWADDR(WriteAddrFifo_AWADDR),
+          .AWLEN(WriteAddrFifo_AWLEN),
+          .AWSIZE(WriteAddrFifo_AWSIZE),
+          .AWBURST(WriteAddrFifo_AWBURST),
+          .AWVALID(awvalid_bank[<%= bank %>]),
+          .AWREADY(awready_bank[<%= bank %>]),
+
+          .WID(WriteDataFifo_WID),
+          .WDATA(WriteDataFifo_WDATA),
+          .WSTRB(WriteDataFifo_WSTRB),
+          .WLAST(wlast_bank[<%= bank %>]),
+          .WVALID(wvalid_bank[<%= bank %>]),
+          .WREADY(wready_bank[<%= bank %>]),
+
+          .BID(bid_bank[<%= bank %>]),
+          .BRESP(bresp_bank[<%= bank %>]),
+          .BVALID(bvalid_bank[<%= bank %>]),
+          .BREADY(bready_bank[<%= bank %>]),
+
+          .ARID(ARID),
+          .ARADDR(ARADDR),
+          .ARLEN(ARLEN),
+          .ARSIZE(ARSIZE),
+          .ARBURST(ARBURST),
+          .ARVALID(arvalid_bank[<%= bank %>]),
+          .ARREADY(arready_bank[<%= bank %>]),
+
+          .RID(rid_bank[<%= bank %>]),
+          .RDATA(rdata_bank[<%= bank %>]),
+          .RRESP(rresp_bank[<%= bank %>]),
+          .RLAST(rlast_bank[<%= bank %>]),
+          .RVALID(rvalid_bank[<%= bank %>]),
+          .RREADY(rready_bank[<%= bank %>]),
+
+          .data_error(data_error_bank[<%= bank %>]));
+
+<% end %>
+
+  assign ARREADY = |(arvalid_bank & arready_bank);
+
+  wire wresp_fifo_ready;
+  wire rdata_fifo_ready;
+
+Arbiter #(.NUM_OF_REQ(<%= num_of_bank %>))
+    WriteResponseArbiter (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(bvalid_bank),
+        .last_in(<%= "%d'b%s" % [num_of_bank, ([1]*num_of_bank).join] %>),
+        .ready_in(bready_bank),
+        .ready_out(wresp_fifo_ready),
+        .lowest_priority_in(<%= "%d'd0" % [Math.log2(num_of_bank).to_i * num_of_bank] %>),
+        .change_priority(1'b0));
+
+  wire               wresp_fifo_valid;
+  wire [IDWIDTH-1:0] wresp_fifo_bid;
+  wire [1:0]         wresp_fifo_bresp;
+
+  assign wresp_fifo_valid = |(bready_bank & bvalid_bank);
+  assign wresp_fifo_bid   = <%= (0...num_of_bank).map{|n| "({#{id_width}{bready_bank[#{n}]}} & bid_bank[#{n}])"}.join("|") %>;
+  assign wresp_fifo_bresp = <%= (0...num_of_bank).map{|n| "({2{bready_bank[#{n}]}} & bresp_bank[#{n}])"}.join("|") %>;
+
+AFIFO #(.DATAWIDTH(IDWIDTH+2), .FIFODEPTH(8))
+    WriteResponseFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(wresp_fifo_valid),
+        .data_in({wresp_fifo_bid,wresp_fifo_bresp}),
+        .ready_in(wresp_fifo_ready),
+        .ready_out(BREADY),
+        .data_out({BID,BRESP}),
+        .valid_out(BVALID),
+        .full());
+
+
+Arbiter #(.NUM_OF_REQ(<%= num_of_bank %>))
+    ReadDataArbiter (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(rvalid_bank),
+<% if read_data_interlave then %>
+        .last_in({<%= num_of_bank %>{1'b1}}),
+<% else %>
+        .last_in(rlast_bank),
+<% end %>
+        .ready_in(rready_bank),
+        .ready_out(rdata_fifo_ready),
+        .lowest_priority_in(<%= "%d'd0" % [Math.log2(num_of_bank).to_i * num_of_bank] %>),
+        .change_priority(1'b0));
+
+  wire                 rdata_fifo_valid;
+  wire [IDWIDTH-1:0]   rdata_fifo_rid;
+  wire [DATAWIDTH-1:0] rdata_fifo_rdata;
+  wire [1:0]           rdata_fifo_rresp;
+  wire                 rdata_fifo_rlast;
+
+  assign rdata_fifo_valid = |(rready_bank & rvalid_bank);
+  assign rdata_fifo_rid   = <%= (0...num_of_bank).map{|n| "({#{id_width}{rready_bank[#{n}]}} & rid_bank[#{n}])"}.join("|") %>;
+  assign rdata_fifo_rdata = <%= (0...num_of_bank).map{|n| "({#{data_width}{rready_bank[#{n}]}} & rdata_bank[#{n}])"}.join("|") %>;
+  assign rdata_fifo_rresp = <%= (0...num_of_bank).map{|n| "({2{rready_bank[#{n}]}} & rresp_bank[#{n}])"}.join("|") %>;
+  assign rdata_fifo_rlast = |(rready_bank & rlast_bank);
+
+DFIFO #(.DATAWIDTH(IDWIDTH+DATAWIDTH+2+1), .FIFODEPTH(512))
+    ReadDataFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(rdata_fifo_valid),
+        .data_in({rdata_fifo_rid,rdata_fifo_rdata,rdata_fifo_rresp,rdata_fifo_rlast}),
+        .ready_in(rdata_fifo_ready),
+        .ready_out(RREADY),
+        .data_out({RID,RDATA,RRESP,RLAST}),
+        .valid_out(RVALID));
+
+  assign data_error = |data_error_bank;
+
+
+  reg [31:0] read_counter = COUNTER_PERIOD;
+  reg [31:0] write_counter = COUNTER_PERIOD;
+
+  always @(posedge ACLK)
+  begin
+    if(!ARESETn) begin
+        read_counter <= COUNTER_PERIOD;
+        read_period <= 1'b0;
+    end
+    else begin
+        if(read_counter == 32'd0) begin
+            read_counter <= COUNTER_PERIOD;
+            read_period <= ~read_period;
+        end
+        else if(ARVALID && ARREADY) begin
+            read_counter <= read_counter - 1;
+        end
+    end
+  end
+
+  always @(posedge ACLK)
+  begin
+    if(!ARESETn) begin
+        write_counter <= COUNTER_PERIOD;
+        write_period <= 1'b0;
+    end
+    else begin
+        if(write_counter == 32'd0) begin
+            write_counter <= COUNTER_PERIOD;
+            write_period <= ~write_period;
+        end
+        else if(AWVALID && AWREADY) begin
+            write_counter <= write_counter - 1;
+        end
+    end
+  end
+
+endmodule

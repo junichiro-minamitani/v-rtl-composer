@@ -1,0 +1,592 @@
+// Copyright (c) 2017-2026 Junichiro Minamitani
+// Supported by Verification Technology Inc.
+//
+// Parameterized AXI3/AXI4 interconnect ERB template.
+// Render via AxicRenderer (samples/shared/axic/axic_renderer.rb) with a config Hash.
+
+module AXIC 
+(
+  input   ACLK,
+  input   ARESETn,
+<%
+
+# master side port signals declaration
+
+  num_of_master_port.times do |master_index| 
+    axi_port_spec = axi_port(:master, master_id_width, address_width, data_width, axi3)
+    axi_port_spec.each do |key, port_list|
+      port_list.each do |port_name, port_attr|
+%>
+  <%=   port_declaration(port_name, port_attr){|name| master_side_port_name(master_index, name)} %>,<%
+      end
+    end
+  end
+%>
+
+<%
+
+# slave side port signals declaration
+
+  num_of_slave_port.times do |slave_index| 
+    axi_port_spec = axi_port(:slave, slave_id_width, address_width, data_width, axi3)
+    axi_port_spec.each do |key, port_list|
+      port_list.each do |port_name, port_attr|
+%>
+  <%=   port_declaration(port_name, port_attr){|name| slave_side_port_name(slave_index, name)} %>,<%
+      end
+    end
+  end
+%>
+
+  input   [<%= Math.log2(num_of_master_port).ceil.to_i*num_of_master_port-1 %>:0] lowest_priority,
+  input   change_priority
+);
+
+<%
+
+# slave arbiter input signal declaration
+
+num_of_slave_port.times do |slave_index|
+%>
+  wire  [<%= num_of_master_port - 1 %>:0]     slave<%=slave_index%>_arbt_valid_in;
+  wire  [<%= num_of_master_port - 1 %>:0]     slave<%=slave_index%>_arbt_last_in;
+  wire  [<%= num_of_master_port - 1 %>:0]     slave<%=slave_index%>_arbt_ready_in;
+
+  wire  [<%= num_of_master_port - 1 %>:0]     slave<%=slave_index%>_arbt_awready_in;
+  wire  [<%= num_of_master_port - 1 %>:0]     slave<%=slave_index%>_arbt_wready_in;
+
+  wire  [<%= num_of_master_port - 1 %>:0]     slave<%=slave_index%>_arbt_arvalid_in;
+  wire  [<%= num_of_master_port - 1 %>:0]     slave<%=slave_index%>_arbt_arready_in;
+<%
+    ["AWREADY", "WREADY", "ARREADY"].each do |net_name| %>
+  <%=   wire_declaration(net_name, {bit_width:1}){|name| slave_fifo_in_net_name(slave_index, name)} %><%
+    end
+end
+
+
+############################################################
+# Request path from master side ports to slave side ports
+#   Write address channel
+#   Write data channel
+#   Read address channel
+############################################################
+
+master_port_configuration.each_with_index do |port_config, master_index| 
+    axi_port_spec = axi_port(:master, master_id_width, address_width, data_width, axi3)
+
+# inner wire declaration
+
+    [:write_address_channel, :write_data_channel,:read_address_channel].each do |channel_name|
+        axi_port_spec[channel_name].each do |net_name, net_attr| %>
+  <%=       wire_declaration(net_name, net_attr){|name| master_fifo_out_net_name(master_index, name)} %><%
+        end
+    end
+
+# channel signals
+
+    write_address_channel = axi_port_spec[:write_address_channel].dup
+    write_data_channel = axi_port_spec[:write_data_channel].dup
+    read_address_channel = axi_port_spec[:read_address_channel].dup
+
+# hand-shake signals are not stored into FIFO (FIFO have dedicated ports)
+
+    write_address_channel.delete("AWVALID")
+    write_address_channel.delete("AWREADY")
+
+    write_data_channel.delete("WVALID")
+    write_data_channel.delete("WREADY")
+
+    read_address_channel.delete("ARVALID")
+    read_address_channel.delete("ARREADY")
+
+# Master port request FIFO
+%>
+  AFIFO #( 
+        .DATAWIDTH(<%= read_address_channel.values.map{|attr| attr[:bit_width]}.sum %>), 
+        .FIFODEPTH(<%= port_config[:read_address_fifo_depth] %>))
+    master<%= "%03d" % master_index %>ReadAddressFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(<%= master_side_port_name(master_index, "ARVALID") %>),
+        .data_in({<%= read_address_channel.keys.map{|name| master_side_port_name(master_index, name)}.join(',') %>}),
+        .ready_in(<%= master_side_port_name(master_index, "ARREADY") %>),
+        .ready_out(<%= master_fifo_out_net_name(master_index, "ARREADY") %>),
+        .data_out({<%= read_address_channel.keys.map{|name| master_fifo_out_net_name(master_index, name)}.join(',') %>}),
+        .valid_out(<%= master_fifo_out_net_name(master_index, "ARVALID") %>),
+        .full());
+
+  AFIFO #( 
+        .DATAWIDTH(<%= write_address_channel.values.map{|attr| attr[:bit_width]}.sum %>), 
+        .FIFODEPTH(<%= port_config[:write_address_fifo_depth] %>))
+    master<%= "%03d" % master_index %>WriteAddressFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(<%= master_side_port_name(master_index, "AWVALID") %>),
+        .data_in({<%= write_address_channel.keys.map{|name| master_side_port_name(master_index, name)}.join(',') %>}),
+        .ready_in(<%= master_side_port_name(master_index, "AWREADY") %>),
+        .ready_out(<%= master_fifo_out_net_name(master_index, "AWREADY") %>),
+        .data_out({<%= write_address_channel.keys.map{|name| master_fifo_out_net_name(master_index, name)}.join(',') %>}),
+        .valid_out(<%= master_fifo_out_net_name(master_index, "AWVALID") %>),
+        .full());
+
+  DFIFO #(
+        .DATAWIDTH(<%= write_data_channel.values.map{|attr| attr[:bit_width]}.sum %>),
+        .FIFODEPTH(<%= port_config[:write_data_fifo_depth] %>))
+    master<%= "%03d" % master_index %>WriteDataFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(<%= master_side_port_name(master_index, "WVALID") %>),
+        .data_in({<%= write_data_channel.keys.map{|name| master_side_port_name(master_index, name)}.join(',') %>}),
+        .ready_in(<%= master_side_port_name(master_index, "WREADY") %>),
+        .ready_out(<%= master_fifo_out_net_name(master_index, "WREADY") %>),
+        .data_out({<%= write_data_channel.keys.map{|name| master_fifo_out_net_name(master_index, name)}.join(',') %>}),
+        .valid_out(<%= master_fifo_out_net_name(master_index, "WVALID") %>));
+
+  wire [<%= num_of_slave_port - 1%>:0] master<%= master_index %>_write_address_ch_select_slave;
+
+  wire [<%= num_of_slave_port - 1%>:0] <%= write_sync_out_net_name(master_index, "valid_in") %>;
+  wire [<%= num_of_slave_port - 1%>:0] <%= write_sync_out_net_name(master_index, "last_in") %>;
+  wire [<%= num_of_slave_port - 1%>:0] <%= write_sync_out_net_name(master_index, "ready_in") %>;
+  wire [<%= num_of_slave_port - 1%>:0] <%= write_sync_out_net_name(master_index, "ready_out") %>;
+
+  wire [<%= num_of_slave_port - 1%>:0] <%= write_sync_out_net_name(master_index, "AWVALID") %>;
+  wire [<%= num_of_slave_port - 1%>:0] <%= write_sync_out_net_name(master_index, "AWREADY") %>;
+  wire [<%= num_of_slave_port - 1%>:0] <%= write_sync_out_net_name(master_index, "WVALID") %>;
+  wire [<%= num_of_slave_port - 1%>:0] <%= write_sync_out_net_name(master_index, "WLAST") %>;
+  wire [<%= num_of_slave_port - 1%>:0] <%= write_sync_out_net_name(master_index, "WREADY") %>;
+
+
+  WriteReqSync #(
+        .SLAVE_NUM(<%= num_of_slave_port %>))
+    master<%= "%03d" % master_index %>WriteReqSync (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .addr_valid_in(<%= master_fifo_out_net_name(master_index, "AWVALID") %>),
+        .addr_ready_in(<%= master_fifo_out_net_name(master_index, "AWREADY") %>),
+
+        .addr_slave_sel(master<%= master_index %>_write_address_ch_select_slave),
+
+        .data_valid_in(<%= master_fifo_out_net_name(master_index, "WVALID") %>),
+        .data_last_in(<%= master_fifo_out_net_name(master_index, "WLAST") %>),
+        .data_ready_in(<%= master_fifo_out_net_name(master_index, "WREADY") %>),
+
+        .arbt_valid_in(<%= write_sync_out_net_name(master_index, "valid_in") %>),
+        .arbt_last_in(<%= write_sync_out_net_name(master_index, "last_in") %>),
+        .arbt_ready_in(<%= write_sync_out_net_name(master_index, "ready_in") %>),
+        .arbt_ready_out(<%= write_sync_out_net_name(master_index, "ready_out") %>),
+
+        .addr_valid_out(<%= write_sync_out_net_name(master_index, "AWVALID") %>),
+        .addr_ready_out(<%= write_sync_out_net_name(master_index, "AWREADY") %>),
+
+        .data_valid_out(<%= write_sync_out_net_name(master_index, "WVALID") %>),
+        .data_last_out(<%= write_sync_out_net_name(master_index, "WLAST") %>),
+        .data_ready_out(<%= write_sync_out_net_name(master_index, "WREADY") %>));
+
+<% slave_port_configuration.each_with_index do |slave_port_config, slave_index| %>
+
+  assign master<%= master_index %>_write_address_ch_select_slave[<%= slave_index %>] =  ((<%= master_fifo_out_net_name(master_index, "AWADDR") %> & <%= slave_port_config[:address_mask] %>) == <%= slave_port_config[:address] %>);
+
+  assign slave<%= slave_index %>_arbt_valid_in[<%= master_index %>] = <%= write_sync_out_net_name(master_index, "valid_in") %>[<%= slave_index %>];
+  assign slave<%= slave_index %>_arbt_last_in[<%= master_index %>] = <%= write_sync_out_net_name(master_index, "last_in") %>[<%= slave_index %>];
+
+  assign slave<%= slave_index %>_arbt_awready_in[<%= master_index %>] = <%= write_sync_out_net_name(master_index, "AWVALID") %>[<%= slave_index %>];
+  assign slave<%= slave_index %>_arbt_wready_in[<%= master_index %>] = <%= write_sync_out_net_name(master_index, "WVALID") %>[<%= slave_index %>];
+
+  assign <%= write_sync_out_net_name(master_index, "ready_in") %>[<%= slave_index %>] = slave<%= slave_index %>_arbt_ready_in[<%= master_index %>];
+
+  assign <%= write_sync_out_net_name(master_index, "AWREADY") %>[<%= slave_index %>] = <%= slave_fifo_in_net_name(slave_index, "AWREADY") %>;
+  assign <%= write_sync_out_net_name(master_index, "WREADY") %>[<%= slave_index %>] = <%= slave_fifo_in_net_name(slave_index, "WREADY") %>;
+
+  wire read_slave<%= slave_index %>_by_master_<%= master_index %> = ((<%= master_fifo_out_net_name(master_index, "ARADDR") %> & <%= slave_port_config[:address_mask] %>) == <%= slave_port_config[:address] %>);
+  assign slave<%= slave_index %>_arbt_arvalid_in[<%= master_index %>] = <%= master_fifo_out_net_name(master_index, "ARVALID") %> & read_slave<%= slave_index %>_by_master_<%= master_index %>;
+
+<% end %>
+  assign <%= master_fifo_out_net_name(master_index, "ARREADY") %> = <%= (0...num_of_slave_port).map{|slave_index| "slave#{slave_index}_arbt_arready_in[#{master_index}]"}.join("|") %>;
+<% 
+end
+
+# Arbiter for requests from master side ports
+
+
+
+slave_port_configuration.each_with_index do |slave_port_config,slave_index|
+%>
+  wire slave<%= slave_index %>_arbt_ready_out = <%= (0...num_of_master_port).map{|master_index| "#{write_sync_out_net_name(master_index, "ready_out")}[#{slave_index}]"}.join("|") %>;
+
+  Arbiter #(.NUM_OF_REQ(<%= num_of_master_port %>))
+    slave<%= "%03d" % slave_index %>_write_request_arbiter (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(slave<%= slave_index %>_arbt_valid_in),
+        .last_in(slave<%= slave_index %>_arbt_last_in),
+        .ready_in(slave<%= slave_index %>_arbt_ready_in),
+        .ready_out(slave<%= slave_index %>_arbt_ready_out),
+        .lowest_priority_in(lowest_priority),
+        .change_priority(change_priority));
+
+  Arbiter #(.NUM_OF_REQ(<%= num_of_master_port %>))
+    slave<%= "%03d" % slave_index %>_read_address_channel_arbiter (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(slave<%= slave_index %>_arbt_arvalid_in),
+        .last_in({<%= num_of_master_port  %>{1'b1}}),
+        .ready_in(slave<%= slave_index %>_arbt_arready_in),
+        .ready_out(<%= slave_fifo_in_net_name(slave_index, "ARREADY") %>),
+        .lowest_priority_in(lowest_priority),
+        .change_priority(change_priority));
+
+<% 
+
+# write control signals
+
+  ["AWVALID","WVALID","WLAST"].each do |signal| %>
+  wire <%= slave_fifo_in_net_name(slave_index, signal) %> = <%= (0...num_of_master_port).map{|master_index| "#{write_sync_out_net_name(master_index, signal)}[#{slave_index}]"}.join("|") %>;
+<% 
+  end 
+
+# Selector of requests from masters
+
+    axi_port_spec = axi_port(:master, master_id_width, address_width, data_width, axi3)
+
+    write_address_channel = axi_port_spec[:write_address_channel].dup
+    write_data_channel = axi_port_spec[:write_data_channel].dup
+    read_address_channel = axi_port_spec[:read_address_channel].dup
+
+    write_address_channel.delete("AWVALID")
+    write_address_channel.delete("AWREADY")
+    write_address_channel.delete("AWID")
+
+    write_data_channel.delete("WVALID")
+    write_data_channel.delete("WLAST")
+    write_data_channel.delete("WREADY")
+    write_data_channel.delete("WID")
+
+    read_address_channel.delete("ARREADY")
+    read_address_channel.delete("ARID")
+
+# usual signals
+
+    master_request_selector = lambda {|channel_signals, ready_signal|
+      channel_signals.each do |base_name, attr|
+        if attr[:direction] == :input then %>
+  wire <%= bit_range(attr[:bit_width]) %> <%= slave_fifo_in_net_name(slave_index,base_name) %> = <%= attr[:bit_width] %>'b0 
+<%        num_of_master_port.times do |master_index| 
+%>                                    | {<%= attr[:bit_width] %>{slave<%= slave_index %><%= ready_signal %>[<%= master_index %>]}} & <%= master_fifo_out_net_name(master_index, base_name) %> 
+<%        end 
+%>                                    ;
+<%      end
+      end
+    }
+
+# [slave side ID] = [master port index] + [master side ID]
+
+    master_id_selector = lambda {|base_name, ready_signal| %>
+  wire <%= bit_range(slave_id_width) %> <%= slave_fifo_in_net_name(slave_index,base_name) %> = <%= slave_id_width %>'b0 
+<%        num_of_master_port.times do |master_index| 
+%>                                    | {<%= slave_id_width %>{slave<%= slave_index %><%= ready_signal %>[<%= master_index %>]}} & {<%= slave_id_width - master_id_width %>'d<%= master_index %>,<%= master_fifo_out_net_name(master_index, base_name) %>} 
+<%        end 
+%>                                    ;
+<%  }
+
+    master_id_selector.call("AWID",  "_arbt_awready_in")
+    master_request_selector.call(write_address_channel, "_arbt_awready_in")
+
+    if axi3 then
+      master_id_selector.call("WID",   "_arbt_wready_in")
+    end
+    master_request_selector.call(write_data_channel,    "_arbt_wready_in")
+
+    master_id_selector.call("ARID",  "_arbt_arready_in")
+    master_request_selector.call(read_address_channel,  "_arbt_arready_in")
+
+
+# Slave port side FIFO
+
+    axi_port_spec = axi_port(:slave, slave_id_width, address_width, data_width, axi3)
+
+    write_address_channel = axi_port_spec[:write_address_channel].dup
+    write_data_channel = axi_port_spec[:write_data_channel].dup
+    read_address_channel = axi_port_spec[:read_address_channel].dup
+
+    write_address_channel.delete("AWREADY")
+    write_address_channel.delete("AWVALID")
+
+    write_data_channel.delete("WREADY")
+    write_data_channel.delete("WVALID")
+
+    read_address_channel.delete("ARREADY")
+    read_address_channel.delete("ARVALID")
+
+%>
+
+  AFIFO #( 
+        .DATAWIDTH(<%= write_address_channel.values.map{|attr| attr[:bit_width]}.sum %>), 
+        .FIFODEPTH(<%= slave_port_config[:write_address_fifo_depth] %>))
+    slave<%= "%03d" % slave_index %>WriteAddressFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(<%= slave_fifo_in_net_name(slave_index, "AWVALID") %>),
+        .data_in({<%= write_address_channel.keys.map{|name| slave_fifo_in_net_name(slave_index, name)}.join(',') %>}),
+        .ready_in(<%= slave_fifo_in_net_name(slave_index, "AWREADY") %>),
+        .ready_out(<%= slave_side_port_name(slave_index, "AWREADY") %>),
+        .data_out({<%= write_address_channel.keys.map{|name| slave_side_port_name(slave_index, name)}.join(',') %>}),
+        .valid_out(<%= slave_side_port_name(slave_index, "AWVALID") %>),
+        .full());
+
+  DFIFO #(
+        .DATAWIDTH(<%= write_data_channel.values.map{|attr| attr[:bit_width]}.sum %>),
+        .FIFODEPTH(<%= slave_port_config[:write_data_fifo_depth] %>))
+    slave<%= "%03d" % slave_index %>WriteDataFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(<%= slave_fifo_in_net_name(slave_index, "WVALID") %>),
+        .data_in({<%= write_data_channel.keys.map{|name| slave_fifo_in_net_name(slave_index, name)}.join(',') %>}),
+        .ready_in(<%= slave_fifo_in_net_name(slave_index, "WREADY") %>),
+        .ready_out(<%= slave_side_port_name(slave_index, "WREADY") %>),
+        .data_out({<%= write_data_channel.keys.map{|name| slave_side_port_name(slave_index, name)}.join(',') %>}),
+        .valid_out(<%= slave_side_port_name(slave_index, "WVALID") %>));
+
+  AFIFO #( 
+        .DATAWIDTH(<%= read_address_channel.values.map{|attr| attr[:bit_width]}.sum %>), 
+        .FIFODEPTH(<%= slave_port_config[:read_address_fifo_depth] %>))
+    slave<%= "%03d" % slave_index %>ReadAddressFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(<%= slave_fifo_in_net_name(slave_index, "ARVALID") %>),
+        .data_in({<%= read_address_channel.keys.map{|name| slave_fifo_in_net_name(slave_index, name)}.join(',') %>}),
+        .ready_in(<%= slave_fifo_in_net_name(slave_index, "ARREADY") %>),
+        .ready_out(<%= slave_side_port_name(slave_index, "ARREADY") %>),
+        .data_out({<%= read_address_channel.keys.map{|name| slave_side_port_name(slave_index, name)}.join(',') %>}),
+        .valid_out(<%= slave_side_port_name(slave_index, "ARVALID") %>),
+        .full());
+
+<%
+end
+
+############################################################
+# Response path from slave side ports to master side ports
+#   Write response channel
+#   Read data channel
+############################################################
+
+  slave_port_configuration.each_with_index do |slave_port_config, slave_index|
+    axi_port_spec = axi_port(:slave, slave_id_width, address_width, data_width, axi3)
+
+    write_response_channel = axi_port_spec[:write_response_channel ].dup
+    read_data_channel = axi_port_spec[:read_data_channel].dup
+
+# wire declaration
+
+    write_response_channel .each do |net_name, net_attr| %>
+  <%=   wire_declaration(net_name, net_attr){|name| slave_fifo_out_net_name(slave_index, name)} %><%
+    end
+
+    read_data_channel .each do |net_name, net_attr| %>
+  <%=   wire_declaration(net_name, net_attr){|name| slave_fifo_out_net_name(slave_index, name)} %><%
+    end
+
+# hand-shake signals are not stored into FIFO (FIFO have dedicated ports)
+
+    write_response_channel.delete("BVALID")
+    write_response_channel.delete("BREADY")
+
+    read_data_channel.delete("RVALID")
+    read_data_channel.delete("RREADY")
+%>
+
+  AFIFO #( 
+        .DATAWIDTH(<%= write_response_channel.values.map{|attr| attr[:bit_width]}.sum %>), 
+        .FIFODEPTH(<%= slave_port_config[:write_address_fifo_depth] %>))
+    slave<%= "%03d" % slave_index %>WriteResponseFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(<%= slave_side_port_name(slave_index, "BVALID") %>),
+        .data_in({<%= write_response_channel.keys.map{|name| slave_side_port_name(slave_index, name)}.join(',') %>}),
+        .ready_in(<%= slave_side_port_name(slave_index, "BREADY") %>),
+        .ready_out(<%= slave_fifo_out_net_name(slave_index, "BREADY") %>),
+        .data_out({<%= write_response_channel.keys.map{|name| slave_fifo_out_net_name(slave_index, name)}.join(',') %>}),
+        .valid_out(<%= slave_fifo_out_net_name(slave_index, "BVALID") %>),
+        .full());
+
+  DFIFO #(
+        .DATAWIDTH(<%= read_data_channel.values.map{|attr| attr[:bit_width]}.sum %>),
+        .FIFODEPTH(<%= slave_port_config[:write_data_fifo_depth] %>))
+    slave<%= "%03d" % slave_index %>ReadDataFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(<%= slave_side_port_name(slave_index, "RVALID") %>),
+        .data_in({<%= read_data_channel.keys.map{|name| slave_side_port_name(slave_index, name)}.join(',') %>}),
+        .ready_in(<%= slave_side_port_name(slave_index, "RREADY") %>),
+        .ready_out(<%= slave_fifo_out_net_name(slave_index, "RREADY") %>),
+        .data_out({<%= read_data_channel.keys.map{|name| slave_fifo_out_net_name(slave_index, name)}.join(',') %>}),
+        .valid_out(<%= slave_fifo_out_net_name(slave_index, "RVALID") %>));
+
+  wire [<%= num_of_master_port - 1 %>:0] write_response_from_slave<%= slave_index %>_to_master;
+  wire [<%= num_of_master_port - 1 %>:0] read_data_from_slave<%= slave_index %>_to_master;
+<%
+    num_of_master_port.times do |master_index| %>
+  assign write_response_from_slave<%= slave_index %>_to_master[<%= master_index %>] = <%= slave_fifo_out_net_name(slave_index, "BVALID") %> & (<%= slave_fifo_out_net_name(slave_index, "BID") %>[<%= slave_id_width - 1 %>:<%= master_id_width %>] == <%= slave_id_width - master_id_width %>'d<%= master_index %>);
+  assign read_data_from_slave<%= slave_index %>_to_master[<%= master_index %>] = <%= slave_fifo_out_net_name(slave_index, "RVALID") %> & (<%= slave_fifo_out_net_name(slave_index, "RID") %>[<%= slave_id_width - 1 %>:<%= master_id_width %>] == <%= slave_id_width - master_id_width %>'d<%= master_index %>);
+<%    end
+  end
+%>
+
+<%
+# Arbiter and master side FIFOs
+
+  num_of_master_port.times do |master_index| 
+%>
+  wire [<%= num_of_slave_port - 1 %>:0]  <%= response_fifo_arbiter_in_net_name(master_index, "BVALID") %>;
+  wire [<%= num_of_slave_port - 1 %>:0]  <%= response_fifo_arbiter_in_net_name(master_index, "BREADY") %>;
+
+  wire [<%= num_of_slave_port - 1 %>:0]  <%= response_fifo_arbiter_in_net_name(master_index, "RVALID") %>;
+  wire [<%= num_of_slave_port - 1 %>:0]  <%= response_fifo_arbiter_in_net_name(master_index, "RLAST") %>;
+  wire [<%= num_of_slave_port - 1 %>:0]  <%= response_fifo_arbiter_in_net_name(master_index, "RREADY") %>;
+
+  wire         <%= response_master_fifo_in_net_name(master_index, "BREADY") %>;
+  wire         <%= response_master_fifo_in_net_name(master_index, "RREADY") %>;
+
+<%  num_of_slave_port.times do |slave_index| %>
+  assign <%= response_fifo_arbiter_in_net_name(master_index, "BVALID") %>[<%= slave_index %>] = write_response_from_slave<%= slave_index %>_to_master[<%= master_index %>] & <%= slave_fifo_out_net_name(slave_index, "BVALID") %>;
+  assign <%= response_fifo_arbiter_in_net_name(master_index, "RVALID") %>[<%= slave_index %>] = read_data_from_slave<%= slave_index %>_to_master[<%= master_index %>] & <%= slave_fifo_out_net_name(slave_index, "RVALID") %>;
+  assign <%= response_fifo_arbiter_in_net_name(master_index, "RLAST") %>[<%= slave_index %>] = read_data_from_slave<%= slave_index %>_to_master[<%= master_index %>] & <%= slave_fifo_out_net_name(slave_index, "RLAST") %>;
+<%  end %>
+
+
+<%  if  num_of_slave_port > 1 then %>
+  Arbiter #(.NUM_OF_REQ(<%= num_of_slave_port %>))
+    master<%= "%03d" % master_index %>_write_response_channel_arbiter (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(<%= response_fifo_arbiter_in_net_name(master_index, "BVALID") %>),
+        .last_in({<%= num_of_slave_port %>{1'b1}}),
+        .ready_in(<%= response_fifo_arbiter_in_net_name(master_index, "BREADY") %>),
+        .ready_out(<%= response_master_fifo_in_net_name(master_index, "BREADY") %>),
+        .lowest_priority_in(<%= Math.log2(num_of_slave_port).ceil.to_i*num_of_slave_port %>'b0),
+        .change_priority(1'b0)
+  );
+
+
+  Arbiter #(.NUM_OF_REQ(<%= num_of_slave_port %>))
+    master<%= "%03d" % master_index %>_read_data_channel_arbiter (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(<%= response_fifo_arbiter_in_net_name(master_index, "RVALID") %>),
+<%   if read_data_ineterleave then %>
+        .last_in({<%= num_of_slave_port %>{1'b1}}),
+<%   else %>
+        .last_in(<%= response_fifo_arbiter_in_net_name(master_index, "RLAST") %>),
+<%   end %>
+        .ready_in(<%= response_fifo_arbiter_in_net_name(master_index, "RREADY") %>),
+        .ready_out(<%= response_master_fifo_in_net_name(master_index, "RREADY") %>),
+        .lowest_priority_in(<%= Math.log2(num_of_slave_port).ceil.to_i*num_of_slave_port %>'b0),
+        .change_priority(1'b0)
+  );
+<%  else %>
+
+  assign <%= response_fifo_arbiter_in_net_name(master_index, "BREADY") %>[0] = <%= response_master_fifo_in_net_name(master_index, "BREADY") %> & <%= response_fifo_arbiter_in_net_name(master_index, "BVALID") %>;
+  assign <%= response_fifo_arbiter_in_net_name(master_index, "RREADY") %>[0] = <%= response_master_fifo_in_net_name(master_index, "RREADY") %> & <%= response_fifo_arbiter_in_net_name(master_index, "RVALID") %>;
+
+<%  end %>
+
+<%
+  end
+
+   num_of_slave_port.times do |slave_index| %>
+
+  assign <%= slave_fifo_out_net_name(slave_index, "BREADY") %> = 1'b0<%
+      num_of_master_port.times do |master_index| %>
+                          | <%= response_fifo_arbiter_in_net_name(master_index, "BREADY") %>[<%= slave_index %>]<%
+      end %>
+                          ;
+
+  assign <%= slave_fifo_out_net_name(slave_index, "RREADY") %> = 1'b0<%
+      num_of_master_port.times do |master_index| %>
+                          | <%= response_fifo_arbiter_in_net_name(master_index, "RREADY") %>[<%= slave_index %>]<%
+      end %>
+                          ;
+<% end
+
+# master side response FIFO input selector
+
+  master_port_configuration.each_with_index do |master_port_config, master_index| 
+    axi_port_spec = axi_port(:master, master_id_width, address_width, data_width, axi3)
+
+    write_response_channel = axi_port_spec[:write_response_channel ].dup
+    read_data_channel = axi_port_spec[:read_data_channel].dup
+
+    write_response_channel.delete("BID")
+    write_response_channel.delete("BREADY")
+    read_data_channel.delete("RID")
+    read_data_channel.delete("RREADY")
+
+    slave_response_selector = lambda {|channel_signals, ready_signal|
+      channel_signals.each do |base_name, attr|
+        if attr[:direction] == :output then %>
+  wire <%= bit_range(attr[:bit_width]) %> <%= response_master_fifo_in_net_name(master_index,base_name) %> = <%= attr[:bit_width] %>'b0 
+<%        num_of_slave_port.times do |slave_index| 
+%>                                        | {<%= attr[:bit_width] %>{<%= response_fifo_arbiter_in_net_name(master_index, ready_signal) %>[<%= slave_index %>]}} & <%= slave_fifo_out_net_name(slave_index, base_name) %> 
+<%        end 
+%>                                        ;
+<%      end
+      end
+    }
+
+# [slave side ID] = [master port index] + [master side ID]
+
+    slave_id_selector = lambda {|base_name, ready_signal| %>
+  wire <%= bit_range(master_id_width) %> <%= response_master_fifo_in_net_name(master_index,base_name) %> = <%= master_id_width %>'b0 
+<%        num_of_slave_port.times do |slave_index| 
+%>                                        | {<%= master_id_width %>{<%= response_fifo_arbiter_in_net_name(master_index, ready_signal) %>[<%= slave_index %>]}} & <%= slave_fifo_out_net_name(slave_index, base_name) %>[<%= master_id_width - 1 %>:0] 
+<%        end 
+%>                                        ;
+<%  }
+
+    slave_id_selector.call("BID",  "BREADY")
+    slave_response_selector.call(write_response_channel, "BREADY")
+
+    slave_id_selector.call("RID",  "RREADY")
+    slave_response_selector.call(read_data_channel,  "RREADY")
+
+    write_response_channel = axi_port_spec[:write_response_channel ].dup
+    read_data_channel = axi_port_spec[:read_data_channel].dup
+
+    write_response_channel.delete("BVALID")
+    write_response_channel.delete("BREADY")
+    read_data_channel.delete("RVALID")
+    read_data_channel.delete("RREADY")
+%>
+  AFIFO #( 
+        .DATAWIDTH(<%= write_response_channel.values.map{|attr| attr[:bit_width]}.sum %>), 
+        .FIFODEPTH(<%= master_port_config[:write_address_fifo_depth] %>))
+    master<%= "%03d" % master_index %>WriteResponseFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(<%= response_master_fifo_in_net_name(master_index, "BVALID") %>),
+        .data_in({<%= write_response_channel.keys.map{|name| response_master_fifo_in_net_name(master_index, name)}.join(',') %>}),
+        .ready_in(<%= response_master_fifo_in_net_name(master_index, "BREADY") %>),
+
+        .ready_out(<%= master_side_port_name(master_index, "BREADY") %>),
+        .data_out({<%= write_response_channel.keys.map{|name| master_side_port_name(master_index, name)}.join(',') %>}),
+        .valid_out(<%= master_side_port_name(master_index, "BVALID") %>),
+        .full());
+
+  DFIFO #(
+        .DATAWIDTH(<%= read_data_channel.values.map{|attr| attr[:bit_width]}.sum %>),
+        .FIFODEPTH(<%= master_port_config[:read_data_fifo_depth] %>))
+    master<%= "%03d" % master_index %>ReadDataFifo (
+        .clk(ACLK),
+        .n_reset(ARESETn),
+        .valid_in(<%= response_master_fifo_in_net_name(master_index, "RVALID") %>),
+        .data_in({<%= read_data_channel.keys.map{|name| response_master_fifo_in_net_name(master_index, name)}.join(',') %>}),
+        .ready_in(<%= response_master_fifo_in_net_name(master_index, "RREADY") %>),
+
+        .ready_out(<%= master_side_port_name(master_index, "RREADY") %>),
+        .data_out({<%= read_data_channel.keys.map{|name| master_side_port_name(master_index, name)}.join(',') %>}),
+        .valid_out(<%= master_side_port_name(master_index, "RVALID") %>));
+
+<%
+  end
+%>
+endmodule
+
